@@ -16,6 +16,9 @@
  *      Anyone. Put the web app URL in the app as DELIVERED_SHEET_URL.
  *      ("Anyone" lets the app's server reach it; the secret keeps others out.)
  *
+ * Brand was added later: blank Brand cells in older rows are filled in; no
+ * other existing cell is ever changed.
+ *
  * Don't rename the tab or reorder the columns. Sorting/filtering is fine, and
  * extra columns to the right of "POD Link" are left alone.
  */
@@ -23,6 +26,9 @@
 var TAB_NAME = 'RTV Delivered';
 var DATE_COLUMNS = ['Return Creation Date', 'Return Delivered Date'];
 var KEY_COLUMNS = ['RTV Invoice No', 'Reverse AWB no', 'Variant SKU'];
+// Columns added after rows already existed: a blank cell in an existing row
+// is filled in; a cell that already has a value is never changed.
+var FILL_BLANK_COLUMNS = ['Brand'];
 
 function doPost(e) {
   var lock = LockService.getScriptLock();
@@ -34,7 +40,7 @@ function doPost(e) {
     }
     lock.waitLock(60000);
     var result = appendNew_(body.columns, body.rows || []);
-    return json_({ ok: true, added: result.added, skipped: result.skipped });
+    return json_({ ok: true, added: result.added, skipped: result.skipped, filled: result.filled });
   } catch (err) {
     return json_({ ok: false, error: String(err) });
   } finally {
@@ -53,16 +59,33 @@ function appendNew_(columns, rows) {
   var lastRow = sheet.getLastRow();
   var data = lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, width).getValues() : [];
   var seen = {};
-  data.forEach(function (r) { seen[key_(r, keyIdx)] = true; });
+  data.forEach(function (r, i) { seen[key_(r, keyIdx)] = i; });
+  var fillIdx = FILL_BLANK_COLUMNS.map(function (c) { return columns.indexOf(c); })
+    .filter(function (i) { return i >= 0; });
+  var filled = fillIdx.map(function () { return 0; });
 
   var fresh = [];
   rows.forEach(function (row) {
     row = row.slice(0, width);
     var k = key_(row, keyIdx);
-    if (seen[k]) return;
-    seen[k] = true;
+    if (seen.hasOwnProperty(k)) {
+      var old = data[seen[k]];
+      if (old) {
+        fillIdx.forEach(function (c, j) {
+          if (old[c] === '' && row[c] !== '' && row[c] != null) { old[c] = row[c]; filled[j]++; }
+        });
+      }
+      return;
+    }
+    seen[k] = null;
     dateIdx.forEach(function (i) { row[i] = toDate_(row[i]); });
     fresh.push(row);
+  });
+
+  fillIdx.forEach(function (c, j) {
+    if (filled[j]) {
+      sheet.getRange(2, c + 1, data.length, 1).setValues(data.map(function (r) { return [r[c]]; }));
+    }
   });
 
   if (fresh.length) {
@@ -72,7 +95,8 @@ function appendNew_(columns, rows) {
       sheet.getRange(start, i + 1, fresh.length, 1).setNumberFormat('dd-mm-yyyy');
     });
   }
-  return { added: fresh.length, skipped: rows.length - fresh.length };
+  var filledTotal = filled.reduce(function (a, b) { return a + b; }, 0);
+  return { added: fresh.length, skipped: rows.length - fresh.length, filled: filledTotal };
 }
 
 function tab_(columns) {
@@ -89,6 +113,12 @@ function tab_(columns) {
     // Keep IDs as text so Sheets doesn't turn long numbers into 1.23E+15.
     ['Marketplace Order ID', 'Reverse AWB no', 'Variant SKU'].forEach(function (c) {
       sheet.getRange(2, columns.indexOf(c) + 1, sheet.getMaxRows() - 1, 1).setNumberFormat('@');
+    });
+  } else {
+    // A column added to the app later (e.g. Brand) gets its header here.
+    var header = sheet.getRange(1, 1, 1, columns.length).getValues()[0];
+    columns.forEach(function (c, i) {
+      if (header[i] === '') sheet.getRange(1, i + 1).setValue(c).setFontWeight('bold');
     });
   }
   return sheet;

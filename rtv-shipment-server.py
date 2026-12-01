@@ -1076,7 +1076,7 @@ DELIVERED_SHEET_RESYNC_SECONDS = 6 * 3600
 DELIVERED_SHEET_COLUMNS = [
     "Marketplace Order ID", "Store Name", "Return Type", "Return Creation Date", "Return Delivered Date",
     "Reverse AWB no", "Variant SKU", "Return Qty", "Seller", "Unit Price", "Order Status",
-    "RTV Invoice No", "POD Link",
+    "RTV Invoice No", "POD Link", "Brand",
 ]
 _delivered_sheet_lock = threading.Lock()
 
@@ -1089,12 +1089,13 @@ def delivered_sheet_rows(conn, shipment_ids=None):
         params.append(list(shipment_ids))
     rows = conn.execute(
         f"""
-        SELECT s.invoice_no, s.delivered_on, s.pod_url, si.tracking_id,
+        SELECT s.invoice_no, s.delivered_on, s.pod_url, v.name AS brand, si.tracking_id,
                COALESCE(si.sku, r.sku, '') AS sku,
                SUM(si.qty) AS qty, MAX(si.value) AS item_value,
                r.marketplace_order_id, r.return_location_name, r.return_type,
                r.return_created_at, r.seller_name, r.sale_price
         FROM shipments s
+        JOIN vendors v ON v.id = s.vendor_id
         JOIN shipment_items si ON si.shipment_id = s.id
         -- Items packed before SKUs were saved (sku NULL) match on the AWB
         -- alone; those AWBs carry a single SKU in the daily data.
@@ -1104,7 +1105,7 @@ def delivered_sheet_rows(conn, shipment_ids=None):
             ORDER BY r.sku LIMIT 1
         ) r ON TRUE
         WHERE s.delivered_at IS NOT NULL AND s.delivered_on >= %s{id_sql}
-        GROUP BY s.invoice_no, s.delivered_on, s.pod_url, si.tracking_id, COALESCE(si.sku, r.sku, ''),
+        GROUP BY s.invoice_no, s.delivered_on, s.pod_url, v.name, si.tracking_id, COALESCE(si.sku, r.sku, ''),
                  r.marketplace_order_id, r.return_location_name, r.return_type,
                  r.return_created_at, r.seller_name, r.sale_price
         ORDER BY s.delivered_on, s.invoice_no, si.tracking_id, COALESCE(si.sku, r.sku, '')
@@ -1128,6 +1129,7 @@ def delivered_sheet_rows(conn, shipment_ids=None):
             "Delivered",
             r["invoice_no"],
             r["pod_url"] or "",
+            r["brand"] or "",
         ])
     return out
 
@@ -1156,7 +1158,7 @@ def push_delivered_sheet(shipment_ids=None):
         if not reply.get("ok"):
             print(f"Delivered sheet refused the update: {reply.get('error')}")
             return None
-        print(f"Delivered sheet: {reply.get('added', 0)} added, {reply.get('skipped', 0)} already there")
+        print(f"Delivered sheet: {reply.get('added', 0)} added, {reply.get('skipped', 0)} already there, {reply.get('filled', 0)} blanks filled")
         return len(rows)
     except Exception as e:  # noqa: BLE001 — a sheet hiccup must never break the app
         print(f"Delivered sheet update failed: {type(e).__name__}: {e}")
