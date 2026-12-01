@@ -1064,6 +1064,116 @@ def upload_pod_to_drive(data, mime_type, filename, month):
     return reply.get("id"), reply.get("url")
 
 
+# ---------- "RTV Delivered" Google Sheet ----------
+# Every delivered invoice (delivery date from DELIVERED_SHEET_FROM on) is
+# written to a Google Sheet through apps-script/delivered-sheet.gs, one row per
+# invoice + reverse AWB + SKU. The script upserts on that key, so sending a row
+# again just refreshes it. Sent right after a delivery / POD edit, and in full
+# on startup and every few hours, which backfills and repairs anything a
+# failed send missed.
+DELIVERED_SHEET_FROM = "2026-11-01"
+DELIVERED_SHEET_RESYNC_SECONDS = 6 * 3600
+DELIVERED_SHEET_COLUMNS = [
+    "Marketplace Order ID", "Store Name", "Return Type", "Return Creation Date", "Return Delivered Date",
+    "Reverse AWB no", "Variant SKU", "Return Qty", "Seller", "Unit Price", "Order Status",
+    "RTV Invoice No", "POD Link",
+]
+_delivered_sheet_lock = threading.Lock()
+
+
+def delivered_sheet_rows(conn, shipment_ids=None):
+    params = [DELIVERED_SHEET_FROM]
+    id_sql = ""
+    if shipment_ids:
+        id_sql = " AND s.id = ANY(%s)"
+        params.append(list(shipment_ids))
+    rows = conn.execute(
+        f"""
+        SELECT s.invoice_no, s.delivered_on, s.pod_url, si.tracking_id,
+               COALESCE(si.sku, r.sku, '') AS sku,
+               SUM(si.qty) AS qty, MAX(si.value) AS item_value,
+               r.marketplace_order_id, r.return_location_name, r.return_type,
+               r.return_created_at, r.seller_name, r.sale_price
+        FROM shipments s
+        JOIN shipment_items si ON si.shipment_id = s.id
+        -- Items packed before SKUs were saved (sku NULL) match on the AWB
+        -- alone; those AWBs carry a single SKU in the daily data.
+        LEFT JOIN LATERAL (
+            SELECT * FROM returns r
+            WHERE r.return_tracking_id = si.tracking_id AND (si.sku IS NULL OR r.sku = si.sku)
+            ORDER BY r.sku LIMIT 1
+        ) r ON TRUE
+        WHERE s.delivered_at IS NOT NULL AND s.delivered_on >= %s{id_sql}
+        GROUP BY s.invoice_no, s.delivered_on, s.pod_url, si.tracking_id, COALESCE(si.sku, r.sku, ''),
+                 r.marketplace_order_id, r.return_location_name, r.return_type,
+                 r.return_created_at, r.seller_name, r.sale_price
+        ORDER BY s.delivered_on, s.invoice_no, si.tracking_id, COALESCE(si.sku, r.sku, '')
+        """,
+        tuple(params),
+    ).fetchall()
+    out = []
+    for r in rows:
+        price = r["sale_price"] if r["sale_price"] is not None else r["item_value"]
+        out.append([
+            r["marketplace_order_id"] or "",
+            r["return_location_name"] or "",
+            r["return_type"] or "",
+            r["return_created_at"].astimezone(IST).date().isoformat() if r["return_created_at"] else "",
+            r["delivered_on"] or "",
+            r["tracking_id"],
+            r["sku"],
+            int(r["qty"] or 0),
+            r["seller_name"] or "",
+            float(price) if price is not None else "",
+            "Delivered",
+            r["invoice_no"],
+            r["pod_url"] or "",
+        ])
+    return out
+
+
+def push_delivered_sheet(shipment_ids=None):
+    """Send delivered rows to the sheet (all of them when shipment_ids is
+    None). Never raises: a failed send is logged and the next full sync
+    catches it up."""
+    url = (os.environ.get("DELIVERED_SHEET_URL") or "").strip()
+    secret = (os.environ.get("DELIVERED_SHEET_SECRET") or "").strip()
+    if not url or not secret:
+        return None
+    try:
+        with _delivered_sheet_lock:  # one writer at a time keeps the sheet's upserts simple
+            conn = get_db()
+            try:
+                rows = delivered_sheet_rows(conn, shipment_ids)
+            finally:
+                conn.close()
+            if not rows:
+                return 0
+            body = json.dumps({"secret": secret, "columns": DELIVERED_SHEET_COLUMNS, "rows": rows}).encode("utf-8")
+            req = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=120) as res:
+                reply = json.loads(res.read())
+        if not reply.get("ok"):
+            print(f"Delivered sheet refused the update: {reply.get('error')}")
+            return None
+        print(f"Delivered sheet: {reply.get('added', 0)} added, {reply.get('updated', 0)} updated")
+        return len(rows)
+    except Exception as e:  # noqa: BLE001 — a sheet hiccup must never break the app
+        print(f"Delivered sheet update failed: {type(e).__name__}: {e}")
+        return None
+
+
+def push_delivered_sheet_later(shipment_ids):
+    # The store shouldn't wait on Google; send in the background.
+    threading.Thread(target=push_delivered_sheet, args=(shipment_ids,), daemon=True).start()
+
+
+def delivered_sheet_resync_loop():
+    while True:
+        push_delivered_sheet()
+        time.sleep(DELIVERED_SHEET_RESYNC_SECONDS)
+
+
 def sync_booking_status(conn, shipment_id):
     """After a gate-out, undo or delivery: bring the courier booking holding
     this invoice in line. Every invoice delivered -> Delivered to Brand;
@@ -2796,6 +2906,7 @@ class Handler(BaseHTTPRequestHandler):
         conn.commit()
         row = self.find_scoped_shipment(conn, shipment_id=shipment_id)
         conn.close()
+        push_delivered_sheet_later([shipment_id])
         self.send_json(200, shipment_list_dict(row))
 
     def mark_delivered(self, shipment_id):
@@ -2859,6 +2970,7 @@ class Handler(BaseHTTPRequestHandler):
         conn.close()
         if not updated:
             raise ApiError(409, "Already marked delivered")
+        push_delivered_sheet_later([shipment_id])
         self.send_json(200, shipment_list_dict(row))
 
     def get_shipment(self, shipment_id):
@@ -3613,6 +3725,8 @@ def main():
     port = int(os.environ.get("PORT") or (sys.argv[1] if len(sys.argv) > 1 else DEFAULT_PORT))
     init_db_with_retry()
     print(f"Database schema: {schema}")
+    if os.environ.get("DELIVERED_SHEET_URL"):
+        threading.Thread(target=delivered_sheet_resync_loop, daemon=True).start()
     # Threaded: browsers open idle pre-connections, which would block a
     # single-threaded server for every other user until they time out.
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
