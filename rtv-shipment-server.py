@@ -1067,10 +1067,10 @@ def upload_pod_to_drive(data, mime_type, filename, month):
 # ---------- "RTV Delivered" Google Sheet ----------
 # Every delivered invoice (delivery date from DELIVERED_SHEET_FROM on) is
 # written to a Google Sheet through apps-script/delivered-sheet.gs, one row per
-# invoice + reverse AWB + SKU. The script upserts on that key, so sending a row
-# again just refreshes it. Sent right after a delivery / POD edit, and in full
-# on startup and every few hours, which backfills and repairs anything a
-# failed send missed.
+# invoice + reverse AWB + SKU. The script only appends: a key already in the
+# sheet is skipped, never rewritten (so later POD/date edits don't reach it).
+# Sent right after a delivery, and in full on startup and every few hours,
+# which backfills and repairs anything a failed send missed.
 DELIVERED_SHEET_FROM = "2026-11-01"
 DELIVERED_SHEET_RESYNC_SECONDS = 6 * 3600
 DELIVERED_SHEET_COLUMNS = [
@@ -1141,7 +1141,7 @@ def push_delivered_sheet(shipment_ids=None):
     if not url or not secret:
         return None
     try:
-        with _delivered_sheet_lock:  # one writer at a time keeps the sheet's upserts simple
+        with _delivered_sheet_lock:  # one writer at a time, so a row can't be appended twice
             conn = get_db()
             try:
                 rows = delivered_sheet_rows(conn, shipment_ids)
@@ -1156,7 +1156,7 @@ def push_delivered_sheet(shipment_ids=None):
         if not reply.get("ok"):
             print(f"Delivered sheet refused the update: {reply.get('error')}")
             return None
-        print(f"Delivered sheet: {reply.get('added', 0)} added, {reply.get('updated', 0)} updated")
+        print(f"Delivered sheet: {reply.get('added', 0)} added, {reply.get('skipped', 0)} already there")
         return len(rows)
     except Exception as e:  # noqa: BLE001 — a sheet hiccup must never break the app
         print(f"Delivered sheet update failed: {type(e).__name__}: {e}")
@@ -2906,7 +2906,6 @@ class Handler(BaseHTTPRequestHandler):
         conn.commit()
         row = self.find_scoped_shipment(conn, shipment_id=shipment_id)
         conn.close()
-        push_delivered_sheet_later([shipment_id])
         self.send_json(200, shipment_list_dict(row))
 
     def mark_delivered(self, shipment_id):

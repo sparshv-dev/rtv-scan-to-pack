@@ -2,10 +2,9 @@
  * RTV — "RTV Delivered" Google Sheet.
  *
  * The RTV app POSTs delivered invoices here (one row per invoice + reverse
- * AWB + SKU). Rows are matched on that key: a known row is refreshed (e.g.
- * after an admin edits the delivery date or POD), a new one is added. The app
- * sends each delivery as it happens and everything again every few hours, so
- * a missed send repairs itself.
+ * AWB + SKU). Append only: a row whose key is already in the sheet is
+ * skipped, never rewritten. The app sends each delivery as it happens and
+ * everything again every few hours, so a missed send repairs itself.
  *
  * Setup (once):
  *   1. Create a new Google Sheet, then Extensions > Apps Script, and paste
@@ -34,8 +33,8 @@ function doPost(e) {
       return json_({ ok: false, error: 'Not allowed' });
     }
     lock.waitLock(60000);
-    var result = upsert_(body.columns, body.rows || []);
-    return json_({ ok: true, added: result.added, updated: result.updated });
+    var result = appendNew_(body.columns, body.rows || []);
+    return json_({ ok: true, added: result.added, skipped: result.skipped });
   } catch (err) {
     return json_({ ok: false, error: String(err) });
   } finally {
@@ -43,39 +42,37 @@ function doPost(e) {
   }
 }
 
-function upsert_(columns, rows) {
+function appendNew_(columns, rows) {
   var sheet = tab_(columns);
   var width = columns.length;
   var keyIdx = KEY_COLUMNS.map(function (c) { return columns.indexOf(c); });
   var dateIdx = DATE_COLUMNS.map(function (c) { return columns.indexOf(c); });
 
+  // Append only: rows already in the sheet are never rewritten, so manual
+  // edits there stay. Existing keys are just skipped.
   var lastRow = sheet.getLastRow();
   var data = lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, width).getValues() : [];
-  var where = {};
-  data.forEach(function (r, i) { where[key_(r, keyIdx)] = i; });
+  var seen = {};
+  data.forEach(function (r) { seen[key_(r, keyIdx)] = true; });
 
-  var added = 0, updated = 0;
+  var fresh = [];
   rows.forEach(function (row) {
     row = row.slice(0, width);
-    dateIdx.forEach(function (i) { row[i] = toDate_(row[i]); });
     var k = key_(row, keyIdx);
-    if (where.hasOwnProperty(k)) {
-      data[where[k]] = row;
-      updated++;
-    } else {
-      where[k] = data.length;
-      data.push(row);
-      added++;
-    }
+    if (seen[k]) return;
+    seen[k] = true;
+    dateIdx.forEach(function (i) { row[i] = toDate_(row[i]); });
+    fresh.push(row);
   });
 
-  if (data.length) {
-    sheet.getRange(2, 1, data.length, width).setValues(data);
+  if (fresh.length) {
+    var start = lastRow + 1;
+    sheet.getRange(start, 1, fresh.length, width).setValues(fresh);
     dateIdx.forEach(function (i) {
-      sheet.getRange(2, i + 1, data.length, 1).setNumberFormat('dd-mm-yyyy');
+      sheet.getRange(start, i + 1, fresh.length, 1).setNumberFormat('dd-mm-yyyy');
     });
   }
-  return { added: added, updated: updated };
+  return { added: fresh.length, skipped: rows.length - fresh.length };
 }
 
 function tab_(columns) {
