@@ -783,9 +783,14 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
       <p class="field-error" id="pendCloseErr" style="grid-column:1/-1; margin:0;"></p>
     </div>
     <div class="table-wrap">
-      <table class="data-table"><thead><tr><th class="pick"><input type="checkbox" id="pendPickAll" title="Select all shown"></th><th>Return ID</th><th>SKU</th><th>Type</th><th>Seller</th><th>Hub</th><th>Clock started</th><th>Age</th><th>Bucket</th><th>Status</th></tr></thead><tbody id="pendBody"></tbody></table>
+      <table class="data-table"><thead><tr><th class="pick"><input type="checkbox" id="pendPickAll" title="Select all on this page"></th><th>Return ID</th><th>SKU</th><th>Type</th><th>Seller</th><th>Hub</th><th>Clock started</th><th>Age</th><th>Bucket</th><th>Status</th></tr></thead><tbody id="pendBody"></tbody></table>
     </div>
-    <p class="hint" id="pendMore" style="margin:8px 0 0;"></p>
+    <div id="pendPager" style="display:flex; gap:12px; align-items:center; justify-content:flex-end; flex-wrap:wrap; margin-top:12px;">
+      <span class="hint" id="pendMore" style="margin:0 auto 0 0;"></span>
+      <button type="button" class="btn small secondary" id="pendPrev">Previous</button>
+      <span class="hint" id="pendPageNo" style="margin:0;"></span>
+      <button type="button" class="btn small secondary" id="pendNext">Next</button>
+    </div>
   </div>
   <div class="card">
     <h2>Closed returns</h2>
@@ -4324,7 +4329,11 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
 
   // ================= pendency =================
   var PEND_BUCKETS = ["1 day", "2 days", "3+ days"];
-  var PEND_SHOW_MAX = 500;
+  var PEND_SHOW_MAX = 500; // closed returns list
+  var PEND_PAGE_SIZE = 30;
+  var pendPage = 0; // 0-based page of the Pending returns table
+  function pendPageRows(rows) { return rows.slice(pendPage * PEND_PAGE_SIZE, (pendPage + 1) * PEND_PAGE_SIZE); }
+  function renderPendFromStart() { pendPage = 0; renderPendList(); } // after any filter change
   var pendItems = [];
   var pendPicked = new Set(); // "returnId|sku" of ticked rows
   function pendKey(it) { return it.returnId + "|" + (it.sku || ""); }
@@ -4361,7 +4370,7 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
     document.getElementById("pendMonthPicker").classList.remove("is-open");
     renderPendMonthPicker();
     renderPendGrid();
-    renderPendList();
+    renderPendFromStart();
     renderClosedReturns();
     renderOpenShipments();
     updatePendSubCounts();
@@ -4447,7 +4456,7 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
   }
   document.getElementById("pendPickAll").addEventListener("change", function () {
     var on = this.checked;
-    filteredPend().slice(0, PEND_SHOW_MAX).forEach(function (it) { if (on) pendPicked.add(pendKey(it)); else pendPicked.delete(pendKey(it)); });
+    pendPageRows(filteredPend()).forEach(function (it) { if (on) pendPicked.add(pendKey(it)); else pendPicked.delete(pendKey(it)); });
     renderPendList();
   });
   ["pendCloseReason", "pendCloseRemarks"].forEach(function (id) {
@@ -4554,7 +4563,7 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
       if (n) b.addEventListener("click", function () {
         document.getElementById("pendHub").value = hub || "";
         document.getElementById("pendBucket").value = bucket || "";
-        renderPendList();
+        renderPendFromStart();
         document.getElementById("pendSearch").scrollIntoView({ behavior: "smooth", block: "center" });
       });
       td.appendChild(b);
@@ -4598,12 +4607,15 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
 
   function renderPendList() {
     var rows = filteredPend();
+    var pages = Math.max(1, Math.ceil(rows.length / PEND_PAGE_SIZE));
+    pendPage = Math.min(pendPage, pages - 1); // the list can shrink after closing returns
+    var shown = pendPageRows(rows);
     var returns = new Set(rows.map(function (it) { return it.returnId; })).size;
     document.getElementById("pendStats").innerHTML = "<span><b>" + rows.length.toLocaleString("en-IN") + "</b>items</span>" +
       "<span><b>" + returns.toLocaleString("en-IN") + "</b>returns</span>" +
       "<span><b>" + rows.filter(function (it) { return it.bucket === "3+ days"; }).length.toLocaleString("en-IN") + "</b>3+ days</span>";
     var body = document.getElementById("pendBody");
-    body.innerHTML = rows.slice(0, PEND_SHOW_MAX).map(function (it) {
+    body.innerHTML = shown.map(function (it) {
       var cls = it.bucket === "1 day" ? "b1" : it.bucket === "2 days" ? "b2" : "b3";
       var key = pendKey(it);
       return "<tr><td class='pick'><input type='checkbox' class='pend-pick' data-key='" + escapeHtml(key) + "'" + (pendPicked.has(key) ? " checked" : "") + "></td><td class='mono'>" + escapeHtml(it.returnId) + "</td><td class='mono'>" + escapeHtml(it.sku) + "</td><td>" + escapeHtml(it.returnType) + "</td>" +
@@ -4618,17 +4630,23 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
         updateCloseBar();
       });
     });
-    var shown = rows.slice(0, PEND_SHOW_MAX);
     document.getElementById("pendPickAll").checked = shown.length > 0 && shown.every(function (it) { return pendPicked.has(pendKey(it)); });
     updateCloseBar();
-    document.getElementById("pendMore").textContent = rows.length > PEND_SHOW_MAX
-      ? "Showing the oldest " + PEND_SHOW_MAX + " of " + rows.length.toLocaleString("en-IN") + " — narrow the filters, or download the CSV for all of them." : "";
+    var first = pendPage * PEND_PAGE_SIZE;
+    document.getElementById("pendPager").style.display = pages > 1 ? "flex" : "none";
+    document.getElementById("pendMore").textContent = "Showing " + (first + 1).toLocaleString("en-IN") + "–" + (first + shown.length).toLocaleString("en-IN") +
+      " of " + rows.length.toLocaleString("en-IN") + ", oldest first. The CSV has all of them.";
+    document.getElementById("pendPageNo").textContent = "Page " + (pendPage + 1) + " of " + pages;
+    document.getElementById("pendPrev").disabled = pendPage === 0;
+    document.getElementById("pendNext").disabled = pendPage >= pages - 1;
   }
+  document.getElementById("pendPrev").addEventListener("click", function () { pendPage--; renderPendList(); });
+  document.getElementById("pendNext").addEventListener("click", function () { pendPage++; renderPendList(); });
   ["pendSearch", "pendHub", "pendBucket", "pendType"].forEach(function (id) {
-    document.getElementById(id).addEventListener(id === "pendSearch" ? "input" : "change", renderPendList);
+    document.getElementById(id).addEventListener(id === "pendSearch" ? "input" : "change", renderPendFromStart);
   });
   document.getElementById("pendClear").addEventListener("click", function () {
-    clearFilters(["pendSearch", "pendHub", "pendBucket", "pendType"], renderPendList);
+    clearFilters(["pendSearch", "pendHub", "pendBucket", "pendType"], renderPendFromStart);
   });
   document.getElementById("pendCsv").addEventListener("click", function () {
     downloadCsv("rtv-pending-to-scan-" + istToday() + ".csv",
