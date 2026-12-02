@@ -16,8 +16,10 @@
  *      Anyone. Put the web app URL in the app as DELIVERED_SHEET_URL.
  *      ("Anyone" lets the app's server reach it; the secret keeps others out.)
  *
- * Brand was added later: blank Brand cells in older rows are filled in; no
- * other existing cell is ever changed.
+ * Cells that already have a value are never changed. Blank ones are filled in
+ * two cases: Brand (added later), and a row that was added without a SKU
+ * because its AWB wasn't in the daily data yet. When the SKU turns up, that
+ * row is completed instead of the item being added a second time.
  *
  * Don't rename the tab or reorder the columns. Sorting/filtering is fine, and
  * extra columns to the right of "POD Link" are left alone.
@@ -29,6 +31,8 @@ var KEY_COLUMNS = ['RTV Invoice No', 'Reverse AWB no', 'Variant SKU'];
 // Columns added after rows already existed: a blank cell in an existing row
 // is filled in; a cell that already has a value is never changed.
 var FILL_BLANK_COLUMNS = ['Brand'];
+// Kept as text so Sheets doesn't turn IDs into numbers or dates.
+var TEXT_COLUMNS = ['Marketplace Order ID', 'Reverse AWB no', 'Variant SKU'];
 
 function doPost(e) {
   var lock = LockService.getScriptLock();
@@ -64,6 +68,12 @@ function appendNew_(columns, rows) {
     .filter(function (i) { return i >= 0; });
   var filled = fillIdx.map(function () { return 0; });
 
+  var skuIdx = columns.indexOf('Variant SKU');
+  var textIdx = TEXT_COLUMNS.map(function (c) { return columns.indexOf(c); });
+  var sentKeys = {};
+  rows.forEach(function (row) { sentKeys[key_(row, keyIdx)] = true; });
+  var completed = 0;
+
   var fresh = [];
   rows.forEach(function (row) {
     row = row.slice(0, width);
@@ -77,8 +87,30 @@ function appendNew_(columns, rows) {
       }
       return;
     }
-    seen[k] = null;
     dateIdx.forEach(function (i) { row[i] = toDate_(row[i]); });
+
+    // Same invoice + AWB already here with a blank SKU, and the app no longer
+    // sends that blank row: it's this item, now known. Complete that row.
+    var blank = row.slice();
+    blank[skuIdx] = '';
+    var blankKey = key_(blank, keyIdx);
+    if (row[skuIdx] !== '' && typeof seen[blankKey] === 'number' && !sentKeys[blankKey]) {
+      var at = seen[blankKey];
+      delete seen[blankKey];
+      seen[k] = at;
+      row.forEach(function (v, i) {
+        if (data[at][i] !== '' || v === '' || v == null) return;
+        var cell = sheet.getRange(at + 2, i + 1);
+        if (textIdx.indexOf(i) >= 0) cell.setNumberFormat('@');
+        if (dateIdx.indexOf(i) >= 0) cell.setNumberFormat('dd-mm-yyyy');
+        cell.setValue(v);
+        data[at][i] = v;
+        completed++;
+      });
+      return;
+    }
+
+    seen[k] = null;
     fresh.push(row);
   });
 
@@ -90,12 +122,15 @@ function appendNew_(columns, rows) {
 
   if (fresh.length) {
     var start = lastRow + 1;
+    textIdx.forEach(function (i) {
+      sheet.getRange(start, i + 1, fresh.length, 1).setNumberFormat('@');
+    });
     sheet.getRange(start, 1, fresh.length, width).setValues(fresh);
     dateIdx.forEach(function (i) {
       sheet.getRange(start, i + 1, fresh.length, 1).setNumberFormat('dd-mm-yyyy');
     });
   }
-  var filledTotal = filled.reduce(function (a, b) { return a + b; }, 0);
+  var filledTotal = filled.reduce(function (a, b) { return a + b; }, completed);
   return { added: fresh.length, skipped: rows.length - fresh.length, filled: filledTotal };
 }
 
@@ -110,8 +145,7 @@ function tab_(columns) {
   if (sheet.getLastRow() === 0) {
     sheet.getRange(1, 1, 1, columns.length).setValues([columns]).setFontWeight('bold');
     sheet.setFrozenRows(1);
-    // Keep IDs as text so Sheets doesn't turn long numbers into 1.23E+15.
-    ['Marketplace Order ID', 'Reverse AWB no', 'Variant SKU'].forEach(function (c) {
+    TEXT_COLUMNS.forEach(function (c) {
       sheet.getRange(2, columns.indexOf(c) + 1, sheet.getMaxRows() - 1, 1).setNumberFormat('@');
     });
   } else {
