@@ -739,13 +739,20 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
       <p class="eyebrow">Return to Vendor · what is still open</p>
       <h1>Pendency</h1>
     </div>
+    <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+      <div class="month-picker" id="pendMonthPicker">
+        <button type="button" class="btn small secondary" id="pendMonthBtn" aria-haspopup="true">Months: All time ▾</button>
+        <div class="month-picker-pop" id="pendMonthPop"></div>
+      </div>
+    </div>
+  </div>
+  <p class="hint" id="pendMonthHint" style="margin:0 0 12px; font-size:12.5px; color:var(--ink-faint, #8a8f9c);"></p>
   <div class="brand-tabs" id="pendSubTabs" role="tablist">
     <button type="button" data-sub="scan" aria-selected="true">Scan <span class="sub-count" id="pendSubScan"></span></button>
     <button type="button" data-sub="dispatch" aria-selected="false">Dispatch <span class="sub-count" id="pendSubDispatch"></span></button>
     <button type="button" data-sub="delivery" aria-selected="false">Delivery <span class="sub-count" id="pendSubDelivery"></span></button>
   </div>
   <div id="pendScanPanel">
-  </div>
   <div class="card">
     <h2>Returns at the hub, not packed yet</h2>
     <p class="hint">From the latest daily upload. Age counts from <b>Return Created At</b> for RTO and Home Trial returns, and from <b>Picked Up At</b> for all others. A return leaves this list only when it's <b>packed here</b>, or the team <b>closes it</b> as Lost, Rider Miss or Store Miss. Click a number to see those returns.</p>
@@ -4322,6 +4329,53 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
   var pendPicked = new Set(); // "returnId|sku" of ticked rows
   function pendKey(it) { return it.returnId + "|" + (it.sku || ""); }
   var pendSub = "scan";
+
+  // Month filter for the whole tab (IST). Scan goes by clock start, Dispatch
+  // and Delivery by ship date, closed returns by the day they were closed.
+  var pendMonths = []; // selected "YYYY-MM"; empty = all time
+  function istMonth(iso) { return new Date(new Date(iso).getTime() + 5.5 * 3600000).toISOString().slice(0, 7); }
+  function inPendMonths(m) { return !pendMonths.length || pendMonths.indexOf(m) !== -1; }
+  function pendInMonth() { return pendItems.filter(function (it) { return inPendMonths(istMonth(it.clockStart)); }); }
+  function openInMonth() { return openRows.filter(function (s) { return inPendMonths((s.shipDate || "").slice(0, 7)); }); }
+  function closedInMonth() { return closedRows.filter(function (r) { return inPendMonths(istMonth(r.closedAt)); }); }
+  function renderPendMonthPicker() {
+    // Last 12 months, plus any older month that still has something open.
+    var months = Array.from(new Set(recentMonths().concat(
+      pendItems.map(function (it) { return istMonth(it.clockStart); }),
+      openRows.map(function (s) { return (s.shipDate || "").slice(0, 7); }).filter(Boolean)))).sort().reverse();
+    document.getElementById("pendMonthPop").innerHTML = months.map(function (m) {
+      return "<label><input type='checkbox' value='" + m + "'" + (pendMonths.indexOf(m) !== -1 ? " checked" : "") + "> " + escapeHtml(monthLabel(m)) + "</label>";
+    }).join("") + "<div class='mp-actions'><button type='button' class='link-btn' id='pendMonthAll'>All time</button><button type='button' class='btn small' id='pendMonthApply'>Apply</button></div>";
+    document.getElementById("pendMonthBtn").textContent = "Months: " + (pendMonths.length ? (pendMonths.length <= 2 ? pendMonths.slice().sort().map(monthLabel).join(", ") : pendMonths.length + " months") : "All time") + " ▾";
+    document.getElementById("pendMonthAll").addEventListener("click", function () { setPendMonths([]); });
+    document.getElementById("pendMonthApply").addEventListener("click", function () {
+      setPendMonths(Array.from(document.querySelectorAll("#pendMonthPop input:checked")).map(function (c) { return c.value; }));
+    });
+    document.getElementById("pendMonthHint").textContent = !pendMonths.length ? ""
+      : pendSub === "scan" ? "Months go by when the return's clock started; closed returns by the day they were closed."
+      : "Months go by the invoice's ship date.";
+  }
+  function setPendMonths(months) {
+    pendMonths = months;
+    pendPicked.clear(); // never close ticked returns the filter has hidden
+    document.getElementById("pendMonthPicker").classList.remove("is-open");
+    renderPendMonthPicker();
+    renderPendGrid();
+    renderPendList();
+    renderClosedReturns();
+    renderOpenShipments();
+    updatePendSubCounts();
+  }
+  document.getElementById("pendMonthBtn").addEventListener("click", function () {
+    var picker = document.getElementById("pendMonthPicker");
+    if (!picker.classList.contains("is-open")) renderPendMonthPicker(); // drop ticks never applied
+    picker.classList.toggle("is-open");
+  });
+  document.addEventListener("click", function (e) {
+    var picker = document.getElementById("pendMonthPicker");
+    if (!picker.contains(e.target)) picker.classList.remove("is-open");
+  });
+
   function showPendencyView(sub) {
     if (typeof sub === "string") pendSub = sub;
     currentTabShow = function () { showPendencyView(pendSub); };
@@ -4346,15 +4400,17 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
       document.getElementById("osTitle").textContent = sub === "dispatch" ? "Packed, waiting for gate-out" : "Dispatched, waiting for delivery";
       renderOpenShipments();
     }
+    renderPendMonthPicker();
   }
   document.querySelectorAll("#pendSubTabs button").forEach(function (b) {
     b.addEventListener("click", function () { setPendSub(b.dataset.sub); });
   });
   function updatePendSubCounts() {
-    document.getElementById("pendSubScan").textContent = pendItems.length ? "(" + pendItems.length.toLocaleString("en-IN") + ")" : "";
-    var packed = openRows.filter(function (s) { return s.status === "Packed"; }).length;
+    var scan = pendInMonth().length, open = openInMonth();
+    document.getElementById("pendSubScan").textContent = pendItems.length ? "(" + scan.toLocaleString("en-IN") + ")" : "";
+    var packed = open.filter(function (s) { return s.status === "Packed"; }).length;
     document.getElementById("pendSubDispatch").textContent = "(" + packed.toLocaleString("en-IN") + ")";
-    document.getElementById("pendSubDelivery").textContent = "(" + (openRows.length - packed).toLocaleString("en-IN") + ")";
+    document.getElementById("pendSubDelivery").textContent = "(" + (open.length - packed).toLocaleString("en-IN") + ")";
   }
 
   function fillOptions(select, values, allLabel) {
@@ -4376,7 +4432,7 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
       // Keep only ticks for returns that are still pending.
       var live = new Set(pendItems.map(pendKey));
       pendPicked.forEach(function (k) { if (!live.has(k)) pendPicked.delete(k); });
-      renderPendGrid(hubs);
+      renderPendGrid();
       renderPendList();
       updatePendSubCounts();
       loadClosedReturns();
@@ -4432,7 +4488,7 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
     var q = document.getElementById("closedSearch").value.trim().toLowerCase();
     var reason = document.getElementById("closedReason").value, hub = document.getElementById("closedHub").value;
     var from = document.getElementById("closedFrom").value, to = document.getElementById("closedTo").value;
-    return closedRows.filter(function (r) {
+    return closedInMonth().filter(function (r) {
       var day = new Date(new Date(r.closedAt).getTime() + 5.5 * 3600000).toISOString().slice(0, 10);
       if (reason && r.reason !== reason) return false;
       if (hub && r.hub !== hub) return false;
@@ -4442,9 +4498,9 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
     });
   }
   function renderClosedReturns() {
-    var rows = filteredClosed();
+    var rows = filteredClosed(), inMonth = closedInMonth();
     document.getElementById("closedStats").innerHTML = ["Lost", "Rider Miss", "Store Miss"].map(function (rs) {
-      return "<span><b>" + closedRows.filter(function (r) { return r.reason === rs; }).length + "</b>" + rs + "</span>";
+      return "<span><b>" + inMonth.filter(function (r) { return r.reason === rs; }).length + "</b>" + rs + "</span>";
     }).join("");
     var body = document.getElementById("closedBody");
     body.innerHTML = "";
@@ -4484,7 +4540,9 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
       }));
   });
 
-  function renderPendGrid(hubs) {
+  function renderPendGrid() {
+    var items = pendInMonth();
+    var hubs = Array.from(new Set(items.map(function (it) { return it.hub; }))).sort();
     var body = document.getElementById("pendGridBody");
     body.innerHTML = "";
     function countCell(hub, bucket, n, extraClass) {
@@ -4514,9 +4572,9 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
       tr.appendChild(countCell(hubFilter, "", rows.length));
       body.appendChild(tr);
     }
-    hubs.forEach(function (h) { addRow(h, h, pendItems.filter(function (it) { return it.hub === h; })); });
-    if (hubs.length > 1) addRow("All hubs", "", pendItems, true);
-    if (!hubs.length) body.innerHTML = "<tr><td colspan='5' class='empty-state'>Nothing pending — every return in the daily data is packed.</td></tr>";
+    hubs.forEach(function (h) { addRow(h, h, items.filter(function (it) { return it.hub === h; })); });
+    if (hubs.length > 1) addRow("All hubs", "", items, true);
+    if (!hubs.length) body.innerHTML = "<tr><td colspan='5' class='empty-state'>" + (pendItems.length ? "Nothing pending for these months." : "Nothing pending — every return in the daily data is packed.") + "</td></tr>";
   }
 
   function filteredPend() {
@@ -4524,7 +4582,7 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
     var hub = document.getElementById("pendHub").value;
     var bk = document.getElementById("pendBucket").value;
     var type = document.getElementById("pendType").value;
-    return pendItems.filter(function (it) {
+    return pendInMonth().filter(function (it) {
       if (hub && it.hub !== hub) return false;
       if (bk && it.bucket !== bk) return false;
       if (type && (it.returnType || "—") !== type) return false;
@@ -4610,7 +4668,7 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
     var loc = document.getElementById("osLoc").value;
     var age = Number(document.getElementById("osAge").value);
     var from = document.getElementById("osFrom").value, to = document.getElementById("osTo").value;
-    return openRows.filter(function (s) {
+    return openInMonth().filter(function (s) {
       if (st && s.status !== st) return false;
       if (loc && s.returnLocation !== loc) return false;
       if (age && waitingDays(waitingSince(s)) < age) return false;
@@ -4621,11 +4679,11 @@ table.invoice-table tfoot td { border-bottom: none; border-top: 2px solid #1A1A1
   }
 
   function renderOpenShipments() {
-    var rows = filteredOpen();
-    var packed = openRows.filter(function (s) { return s.status === "Packed"; }).length;
+    var rows = filteredOpen(), open = openInMonth();
+    var packed = open.filter(function (s) { return s.status === "Packed"; }).length;
     document.getElementById("openStats").innerHTML =
-      "<span><b>" + packed + "</b>waiting for gate-out</span><span><b>" + (openRows.length - packed) + "</b>waiting for delivery</span>" +
-      "<span><b>" + openRows.filter(function (s) { return waitingDays(waitingSince(s)) >= 3; }).length + "</b>waiting 3 days or more</span>";
+      "<span><b>" + packed + "</b>waiting for gate-out</span><span><b>" + (open.length - packed) + "</b>waiting for delivery</span>" +
+      "<span><b>" + open.filter(function (s) { return waitingDays(waitingSince(s)) >= 3; }).length + "</b>waiting 3 days or more</span>";
     var body = document.getElementById("osBody");
     body.innerHTML = "";
     rows.forEach(function (s) {
